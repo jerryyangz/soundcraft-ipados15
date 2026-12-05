@@ -1,0 +1,126 @@
+name: Build SoundCraft IPA for iPadOS 15.1
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel   # Intel runner, avoids arm64 capacity crunch
+    timeout-minutes: 30
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      # Official static web build from upstream v0.20.1. Hashed asset names in
+      # index.html keep the whole folder consistent, so replace it wholesale.
+      - name: Fetch official SoundCraft web bundle
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o /tmp/soundcraft-web.zip \
+            https://github.com/storytold/soundcraft/releases/download/v0.20.1/soundcraft-web-0.20.1.zip
+          unzip -q /tmp/soundcraft-web.zip -d /tmp/scweb
+          rm -rf web
+          mv /tmp/scweb/soundcraft-web-0.20.1 web
+          test -f web/index.html
+          find web -name '*.wasm' -print -quit | grep -q .
+          du -sh web
+
+      # wasm-bindgen emits arg0.at(arg1); Array/TypedArray.prototype.at() only
+      # exists in Safari/iPadOS 15.4+. On 15.1 the WASM loads but startup throws
+      # a TypeError and the canvas stays blank.
+      - name: Patch web index for iPadOS 15
+        run: python3 patch_index.py
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --use-cache
+
+      - name: Build app (device, arm64)
+        run: |
+          xcodebuild \
+            -project CraftShell.xcodeproj \
+            -scheme CraftShell \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            IPHONEOS_DEPLOYMENT_TARGET=15.1 \
+            ONLY_ACTIVE_ARCH=NO \
+            clean build
+
+      - name: Locate built .app
+        id: app
+        run: |
+          APP="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d | head -1)"
+          if [ -z "$APP" ]; then echo "No .app produced"; exit 1; fi
+          echo "path=$APP" >> "$GITHUB_OUTPUT"
+          echo "Found: $APP"
+
+      # XcodeGen is unreliable about Copy Bundle Resources; inject manually.
+      - name: Inject web bundle and icon into app
+        run: |
+          APP="${{ steps.app.outputs.path }}"
+          rm -rf "$APP/web"
+          cp -R web "$APP/web"
+          cp AppIcon76x76@2x~ipad.png "$APP/"
+          test -f "$APP/web/index.html"
+          test -f "$APP/AppIcon76x76@2x~ipad.png"
+          find "$APP/web" -name '*.wasm' -print -quit | grep -q .
+          du -sh "$APP/web"
+
+      - name: Ad-hoc codesign
+        run: |
+          APP="${{ steps.app.outputs.path }}"
+          codesign --force --deep --sign - \
+            --identifier com.artcraft.soundcraft.ios15 \
+            "$APP"
+          codesign -vv --deep --strict "$APP" || true
+
+      - name: Package IPA
+        run: |
+          APP="${{ steps.app.outputs.path }}"
+          test -f "$APP/web/index.html" || { echo "FATAL: web/index.html missing"; exit 1; }
+          test -n "$(find "$APP/web" -name '*.wasm' -print -quit)" || { echo "FATAL: no wasm"; exit 1; }
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry SoundCraft-iPadOS15.ipa Payload
+          shasum -a 256 SoundCraft-iPadOS15.ipa | tee SoundCraft-iPadOS15.ipa.sha256
+          ls -lh SoundCraft-iPadOS15.ipa
+          test "$(stat -f%z SoundCraft-iPadOS15.ipa)" -gt 10000000 || { echo "FATAL: IPA too small"; exit 1; }
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoundCraft-iPadOS15
+          path: |
+            build/SoundCraft-iPadOS15.ipa
+            build/SoundCraft-iPadOS15.ipa.sha256
+          retention-days: 90
+          compression-level: 0
+
+      - name: Publish IPA to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create soundcraft-ipados15 \
+            build/SoundCraft-iPadOS15.ipa build/SoundCraft-iPadOS15.ipa.sha256 \
+            --title "SoundCraft iPadOS 15.1 build (auto)" \
+            --notes "ObjC shell + upstream WebAssembly bundle. Re-sign with Sideloadly before installing." || \
+          gh release upload soundcraft-ipados15 \
+            build/SoundCraft-iPadOS15.ipa build/SoundCraft-iPadOS15.ipa.sha256 --clobber
