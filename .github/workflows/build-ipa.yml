@@ -101,7 +101,8 @@ jobs:
           zip -qry SoundCraft-iPadOS15.ipa Payload
           shasum -a 256 SoundCraft-iPadOS15.ipa | tee SoundCraft-iPadOS15.ipa.sha256
           ls -lh SoundCraft-iPadOS15.ipa
-          test "$(stat -f%z SoundCraft-iPadOS15.ipa)" -gt 10000000 || { echo "FATAL: IPA too small"; exit 1; }
+          # SoundCraft's wasm is ~19 MB raw but zips down to ~7 MB.
+          test "$(stat -f%z SoundCraft-iPadOS15.ipa)" -gt 3000000 || { echo "FATAL: IPA too small"; exit 1; }
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
